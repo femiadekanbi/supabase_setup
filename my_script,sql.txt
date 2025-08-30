@@ -1,0 +1,175 @@
+-- Enable UUID extension
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- Enable RLS on polls table
+ALTER TABLE polls ENABLE ROW LEVEL SECURITY;
+
+-- Enable RLS on poll_options table
+ALTER TABLE poll_options ENABLE ROW LEVEL SECURITY;
+
+-- Enable RLS on votes table
+ALTER TABLE votes ENABLE ROW LEVEL SECURITY;
+
+-- Policies for polls table
+-- Allow users to view public polls
+CREATE POLICY "Public polls are viewable by everyone" 
+  ON polls FOR SELECT 
+  USING (is_public = TRUE);
+
+-- Allow authenticated users to view their own private polls
+CREATE POLICY "Users can view their own polls" 
+  ON polls FOR SELECT 
+  USING (auth.uid() = user_id);
+
+-- Allow authenticated users to insert their own polls
+CREATE POLICY "Users can create their own polls" 
+  ON polls FOR INSERT 
+  WITH CHECK (auth.uid() = user_id);
+
+-- Allow authenticated users to update their own polls
+CREATE POLICY "Users can update their own polls" 
+  ON polls FOR UPDATE 
+  USING (auth.uid() = user_id);
+
+-- Allow authenticated users to delete their own polls
+CREATE POLICY "Users can delete their own polls" 
+  ON polls FOR DELETE 
+  USING (auth.uid() = user_id);
+
+-- Policies for poll_options table
+-- Allow users to view options for public polls
+CREATE POLICY "Poll options are viewable by everyone for public polls" 
+  ON poll_options FOR SELECT 
+  USING (
+    EXISTS (
+      SELECT 1 FROM polls 
+      WHERE polls.id = poll_options.poll_id AND polls.is_public = TRUE
+    )
+  );
+
+-- Allow authenticated users to view options for their own polls
+CREATE POLICY "Users can view options for their own polls" 
+  ON poll_options FOR SELECT 
+  USING (
+    EXISTS (
+      SELECT 1 FROM polls 
+      WHERE polls.id = poll_options.poll_id AND polls.user_id = auth.uid()
+    )
+  );
+
+-- Allow authenticated users to insert options for their own polls
+CREATE POLICY "Users can create options for their own polls" 
+  ON poll_options FOR INSERT 
+  WITH CHECK (
+    EXISTS (
+      SELECT 1 FROM polls 
+      WHERE polls.id = poll_options.poll_id AND polls.user_id = auth.uid()
+    )
+  );
+
+-- Allow authenticated users to update options for their own polls
+CREATE POLICY "Users can update options for their own polls" 
+  ON poll_options FOR UPDATE 
+  USING (
+    EXISTS (
+      SELECT 1 FROM polls 
+      WHERE polls.id = poll_options.poll_id AND polls.user_id = auth.uid()
+    )
+  );
+
+-- Allow authenticated users to delete options for their own polls
+CREATE POLICY "Users can delete options for their own polls" 
+  ON poll_options FOR DELETE 
+  USING (
+    EXISTS (
+      SELECT 1 FROM polls 
+      WHERE polls.id = poll_options.poll_id AND polls.user_id = auth.uid()
+    )
+  );
+
+-- Policies for votes table
+-- Allow users to view votes for public polls
+CREATE POLICY "Votes are viewable by everyone for public polls" 
+  ON votes FOR SELECT 
+  USING (
+    EXISTS (
+      SELECT 1 FROM polls 
+      WHERE polls.id = votes.poll_id AND polls.is_public = TRUE
+    )
+  );
+
+-- Allow authenticated users to view votes for their own polls
+CREATE POLICY "Users can view votes for their own polls" 
+  ON votes FOR SELECT 
+  USING (
+    EXISTS (
+      SELECT 1 FROM polls 
+      WHERE polls.id = votes.poll_id AND polls.user_id = auth.uid()
+    )
+  );
+
+-- Allow authenticated users to view their own votes
+CREATE POLICY "Users can view their own votes" 
+  ON votes FOR SELECT 
+  USING (auth.uid() = user_id);
+
+-- Allow authenticated users to insert their own votes
+CREATE POLICY "Users can cast their own votes" 
+  ON votes FOR INSERT 
+  WITH CHECK (auth.uid() = user_id);
+
+-- Allow authenticated users to delete their own votes
+CREATE POLICY "Users can delete their own votes" 
+  ON votes FOR DELETE 
+  USING (auth.uid() = user_id);
+
+-- Create indexes for better performance
+CREATE INDEX idx_polls_user_id ON polls(user_id);
+CREATE INDEX idx_poll_options_poll_id ON poll_options(poll_id);
+CREATE INDEX idx_votes_poll_id ON votes(poll_id);
+CREATE INDEX idx_votes_option_id ON votes(option_id);
+CREATE INDEX idx_votes_user_id ON votes(user_id);
+
+-- Create function to check if poll is still active
+CREATE OR REPLACE FUNCTION is_poll_active(poll_id UUID) 
+RETURNS BOOLEAN AS $$
+DECLARE
+  poll_end_date TIMESTAMP WITH TIME ZONE;
+BEGIN
+  SELECT end_date INTO poll_end_date FROM polls WHERE id = poll_id;
+  RETURN CURRENT_TIMESTAMP < poll_end_date;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Create trigger to prevent voting on expired polls
+CREATE OR REPLACE FUNCTION check_poll_active()
+RETURNS TRIGGER AS $$
+BEGIN
+  IF NOT is_poll_active(NEW.poll_id) THEN
+    RAISE EXCEPTION 'Cannot vote on an expired poll';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER enforce_active_poll_voting
+  BEFORE INSERT ON votes
+  FOR EACH ROW
+  EXECUTE FUNCTION check_poll_active();
+
+-- Create view for poll results
+CREATE VIEW poll_results AS
+SELECT 
+  p.id AS poll_id,
+  p.title AS poll_title,
+  po.id AS option_id,
+  po.text AS option_text,
+  COUNT(v.id) AS vote_count
+FROM 
+  polls p
+  JOIN poll_options po ON p.id = po.poll_id
+  LEFT JOIN votes v ON po.id = v.option_id
+GROUP BY 
+  p.id, p.title, po.id, po.text
+ORDER BY 
+  p.id, vote_count DESC, po.position;
